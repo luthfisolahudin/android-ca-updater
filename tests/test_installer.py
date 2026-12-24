@@ -60,10 +60,14 @@ def test_refuses_non_self_signed_certificates(state_store: StateStore) -> None:
         install_root(device, cert, "Leaf", state_store)
 
 
-def test_install_happy_path(state_store: StateStore, no_sleep: None) -> None:
+def test_install_happy_path(
+    state_store: StateStore, no_sleep: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     device = FakeDevice(dumps=[DIALOG, FILLED, CONFIRM])
     cert = make_cert(der=b"cert-bytes", subject="CN=My Root")
 
+    reads = iter([set(), {cert.fingerprint}])
+    monkeypatch.setattr(device, "user_fingerprints", lambda: next(reads))
     install_root(device, cert, "My Root", state_store)
 
     assert any(command.startswith("mkdir -p") for command in device.commands)
@@ -128,5 +132,7 @@ def test_install_requires_an_unlocked_device(state_store: StateStore) -> None:
 
 def test_installer_activity_is_used(state_store: StateStore, no_sleep: None) -> None:
     device = FakeDevice(dumps=[DIALOG, FILLED, CONFIRM])
-    install_root(device, make_cert(), "My Root", state_store)
+    with pytest.raises(ToolError, match="did not confirm"):
+        install_root(device, make_cert(), "My Root", state_store)
+    assert not state_store.tracked(device.serial)
     assert any(CERT_INSTALLER_PKG in command for command in device.commands)

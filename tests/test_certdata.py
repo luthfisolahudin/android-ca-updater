@@ -160,7 +160,9 @@ def test_classify_root_marks_unknown_cert_as_removed() -> None:
 def write_cache(paths: Paths, text: str, *, fetched_at: datetime) -> None:
     paths.cache.mkdir(parents=True, exist_ok=True)
     paths.certdata_txt.write_text(text)
-    paths.certdata_meta.write_text(json.dumps({"fetched_at": fetched_at.isoformat()}))
+    paths.certdata_meta.write_text(
+        json.dumps({"url": CERTDATA_URL, "fetched_at": fetched_at.isoformat()})
+    )
 
 
 def test_fresh_certdata_cache_skips_the_network(paths: Paths) -> None:
@@ -170,6 +172,15 @@ def test_fresh_certdata_cache_skips_the_network(paths: Paths) -> None:
 
     assert len(store.get()) == 50
     assert http.calls == []
+
+
+def test_archived_cache_requires_new_policy(paths: Paths) -> None:
+    write_cache(paths, synthetic_certdata(50), fetched_at=NOW)
+    paths.certdata_meta.write_text(
+        json.dumps({"url": "https://old.invalid/", "fetched_at": NOW.isoformat()})
+    )
+    with pytest.raises(ToolError, match="cannot download"):
+        CertdataStore(paths, FakeHttp(), now=lambda: NOW).get()
 
 
 def test_stale_certdata_is_downloaded(paths: Paths) -> None:
@@ -189,8 +200,9 @@ def test_truncated_download_keeps_the_cached_copy(
     http = FakeHttp({CERTDATA_URL: (b'# Certificate "one"\n', {})})
     store = CertdataStore(paths, http, now=lambda: NOW)
 
-    assert len(store.get(refresh=True)) == 50
-    assert "rejected certdata download" in capsys.readouterr().err
+    with pytest.raises(ToolError, match="rejected certdata download"):
+        store.get(refresh=True)
+    assert paths.certdata_txt.read_text() == synthetic_certdata(50)
 
 
 def test_missing_certdata_and_no_cache_is_an_error(paths: Paths) -> None:

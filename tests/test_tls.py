@@ -62,3 +62,7 @@ def test_fetch_chain_skips_unreadable_blocks(monkeypatch: pytest.MonkeyPatch) ->
     broken = b"-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n"
     monkeypatch.setattr(tls, "run", lambda *args, **kwargs: completed(broken))
     assert tls.fetch_chain("example.com") == []
+
+
+def test_rejects_wrong_hostname(leaf_a: Cert, root_a: Cert) -> None:
+    assert not tls.verify_with_anchor([leaf_a], root_a, "wrong.invalid")

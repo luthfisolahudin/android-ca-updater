@@ -60,6 +60,11 @@ class HttpClient(Protocol):
         ...
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+
 @dataclass(frozen=True)
 class UrllibHttpClient:
     """HTTP client that refuses to talk to anything but the allowlisted sources."""
@@ -79,7 +84,7 @@ class UrllibHttpClient:
         try:
             # assert_trusted_url() above pins the scheme to https and the host
             # to the allowlist, so no file:/ or custom scheme can be reached.
-            with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310
+            with urllib.request.build_opener(_NoRedirect()).open(request, timeout=30) as response:
                 return response.read(), dict(response.headers)
         except urllib.error.HTTPError as exc:
             if exc.code == 304:

@@ -24,17 +24,13 @@ device actually needs — usually one to three roots.
 
 1. **Reads the device trust store.** Pulls `/system/etc/security/cacerts` and
    indexes every root by public key.
-2. **Verifies real chains.** For each host, fetches the served certificate chain
-   with `openssl s_client` and checks it against the device store, exactly like
-   the browser does.
-3. **Finds the anchor.** If the chain fails, resolves which root from the
-   [Mozilla CA bundle](https://curl.se/ca/cacert.pem) would fix it.
-4. **Installs it.** Converts the root to DER, pushes it to the device, opens
-   `com.android.certinstaller`, and taps through the dialog via
-   `adb shell input` with UI bounds read from `uiautomator dump`.
-
-Nothing outside the Mozilla/CCADB bundle is ever installable — the tool will not
-add arbitrary or self-signed certificates.
+2. **Checks server identity.** OpenSSL checks the TLS chain, server purpose and
+   hostname or IP. The tool reads user root SHA-256 fingerprints from
+   AndroidCAStore using a temporary Android instrumentation APK.
+3. **Finds the anchor.** It resolves a missing issuer against the Mozilla bundle
+   and checks current TLS policy in [Mozilla NSS](https://github.com/mozilla/nss/blob/master/lib/ckfw/builtins/certdata.txt).
+4. **Installs and verifies.** Android's installer adds the certificate. The tool
+   records success only after the expected fingerprint appears in the user store.
 
 ## Where the CAs come from
 
@@ -118,7 +114,7 @@ Two hard limits, stated plainly:
 
 ```bash
 android-ca-updater revoke --stale            # roots now distrusted/expired/removed
-android-ca-updater revoke --name ISRG        # match by name
+android-ca-updater revoke --name "ISRG Root X1"        # match by name
 android-ca-updater revoke --stale --dry-run
 ```
 
@@ -134,18 +130,17 @@ and falls back to Settings > Security if neither opens. If the ROM has no
 certificate-management screen at all, it stops and prints the manual path
 instead of guessing.
 
-`fix` reconciles its state with the device: if a root it installed was removed
-by hand, the next run notices and reinstalls it rather than assuming it is
-still there.
-
-`fix` also refuses to install anything that is not a self-signed root from the
-current bundle, and skips roots Mozilla has distrusted, so a compromised entry
-never reaches the device.
+`fix` reads the live user store, including manually added roots. Revocation
+requires an exact name and a matching SHA-256 fingerprint in the Android
+details dialog. If Android hides the row or fingerprint, remove it manually.
+The post-removal check reads the entire user store. Old policy caches from
+the archived gecko-dev mirror are ignored. Failed policy refreshes stop the operation.
 
 ## Requirements
 
 - `python3` (3.13+), no third-party packages
 - `openssl` in `PATH`
+- JDK 17+ with java, javac and keytool in PATH. Set `ANDROID_HOME` to an Android SDK with a platform and current stable build-tools.
 - `adb` in `PATH` (or `adb` from the Android SDK at the usual locations, or `$ADB`)
 - a device with USB debugging enabled and a screen lock set (Android requires
   one before user CAs can be installed)
@@ -167,10 +162,10 @@ uv tool install .
 
 ```bash
 android-ca-updater doctor                 # what is broken, and which root fixes it
-android-ca-updater doctor --browser       # also confirm in Chrome via logcat
+android-ca-updater doctor --browser       # also confirm using Android HTTPS
 android-ca-updater fix                    # install the missing roots
 android-ca-updater fix --dry-run          # show what would be installed
-android-ca-updater verify                 # re-check hosts in Chrome
+android-ca-updater verify                 # check HTTPS from Android
 android-ca-updater audit                  # expired / distrusted / removed roots on the device
 android-ca-updater revoke --stale         # remove user CAs this tool installed
 android-ca-updater list                   # every bundle root and its status
@@ -218,17 +213,19 @@ run: android-ca-updater fix
   and apps built against older APIs (including most apps that can still run on
   Android 6) do honor them. Certificate-pinned apps ignore them too.
 - **It does not survive a factory reset.** Re-run `fix` afterwards.
-- `verify` reads `net_error -202` (`ERR_CERT_AUTHORITY_INVALID`) from `logcat`
-  after loading each host in Chrome; it is a heuristic, not a formal proof.
+- `verify` requires a real HTTPS response. Redirects count as a completed
+  handshake. The app does not follow redirects or sign into services.
 
 ## Notes and limitations
 
 - Chrome on Android 6 tops out at version 106 and Play Store no longer ships
   newer WebView builds for it. This tool fixes the trust problem, not the
   end-of-life problem.
-- Some vendors store user CAs in a location adb cannot read. Roots installed by
-  hand therefore show up as `MISSING` until they are installed through this tool
-  (or confirmed with `doctor --browser`, which shows `ok?`).
+- Commands that inspect live trust, including `fix --dry-run`, temporarily install
+  an app built locally from the bundled Java source and remove it on exit.
+  It uses the Android platform trust manager with target API 23. A dry run
+  leaves credentials unchanged. If disconnected, check for a leftover package
+  beginning with `org.androidca.check.p` before retrying.
 - Everything the tool installs is recorded in
   `~/.local/state/android-ca-updater/state.json`.
 - The CA bundle is cached for 24 hours; `--refresh` forces a fresh download.

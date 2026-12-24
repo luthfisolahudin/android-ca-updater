@@ -49,6 +49,8 @@ def install_root(
     if dry_run:
         return
     device.ensure_unlocked()
+    if cert.fingerprint in device.user_fingerprints():
+        raise ToolError("certificate already present in Android user store")
     slug = (
         re.sub(r"[^A-Za-z0-9._-]+", "-", safe_cert_name(name)).strip("-") or cert.fingerprint[:12]
     )
@@ -60,6 +62,16 @@ def install_root(
         local.write_bytes(cert.der)
         device.push(local, remote)
 
+    try:
+        _confirm_install(device, remote, name)
+        if cert.fingerprint not in device.user_fingerprints():
+            raise ToolError("Android did not confirm the installed SHA-256 fingerprint")
+        state.track(device.serial, cert, safe_cert_name(name))
+    finally:
+        device.shell(f"rm -f {shlex.quote(remote)}")
+
+
+def _confirm_install(device: AdbDevice, remote: str, name: str) -> None:
     device.shell(
         f"am start -n {CERT_INSTALLER_ACTIVITY} -a android.intent.action.VIEW "
         f"-t application/x-x509-ca-cert -d {shlex.quote('file://' + remote)}"
@@ -117,4 +129,3 @@ def install_root(
         if leftover:
             suffix = f": {leftover[:160]}"
         raise ToolError(f"certificate installer did not finish{suffix}")
-    state.track(device.serial, cert, safe_cert_name(name))

@@ -13,7 +13,7 @@ from conftest import requires_openssl
 
 def test_run_returns_output() -> None:
     result = process.run([sys.executable, "-c", "print('hi')"])
-    assert result.stdout == b"hi\n"
+    assert result.stdout.splitlines() == [b"hi"]
 
 
 def test_run_missing_command() -> None:

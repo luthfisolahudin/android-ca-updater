@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 import time
 
@@ -15,7 +16,6 @@ from .config import (
     USER_TAB_LABELS,
 )
 from .errors import ToolError
-from .state import StateStore
 from .uiautomator import (
     current_focus,
     find_node,
@@ -49,57 +49,56 @@ def open_credential_manager(device: AdbDevice) -> None:
 
 def select_user_tab(device: AdbDevice) -> None:
     tab = find_node_exact(ui_dump(device), USER_TAB_LABELS)
-    if tab is not None:
-        tap_node(device, tab, "the user certificate tab")
-        time.sleep(1.0)
+    if tab is None:
+        raise ToolError("cannot verify user certificate tab")
+    tap_node(device, tab, "the user certificate tab")
+    time.sleep(1.0)
 
 
-def user_ca_names(device: AdbDevice) -> set[str] | None:
-    """Names currently listed under the user tab, or None if unavailable."""
-    if device.is_locked():
-        return None
-    try:
-        open_credential_manager(device)
-        select_user_tab(device)
-        dump = ui_dump(device)
-    except ToolError:
-        return None
-    if dump is None:
-        return None
-    return {(node.get("text") or "").strip() for node in dump.iter("node")}
-
-
-def reconcile(device: AdbDevice, state: StateStore) -> None:
-    names = user_ca_names(device)
-    if names is None:
-        return
-    for fingerprint, info in state.tracked(device.serial).items():
-        name = info.get("name")
-        if name and name not in names:
-            state.untrack(device.serial, fingerprint)
-
-
-def remove_user_ca(device: AdbDevice, name: str) -> None:
+def remove_user_ca(device: AdbDevice, name: str, fingerprint: str) -> None:
     device.ensure_unlocked()
+    if fingerprint not in device.user_fingerprints():
+        raise ToolError("expected fingerprint is absent from the user store")
     open_credential_manager(device)
     select_user_tab(device)
-
-    target = find_node_by_text(ui_dump(device), (name.lower(),))
+    seen: set[tuple[str, ...]] = set()
+    target = None
+    for _ in range(50):
+        page = ui_dump(device)
+        if page is None:
+            break
+        target = find_node_exact(page, (name.lower(),))
+        if target is not None:
+            break
+        rows = tuple(node.get("text", "") for node in page.iter("node"))
+        view = page.find(".//node[@scrollable='true']")
+        if rows in seen or view is None:
+            break
+        seen.add(rows)
+        bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", view.get("bounds", ""))
+        if not bounds:
+            break
+        left, top, right, bottom = map(int, bounds.groups())
+        x = (left + right) // 2
+        margin = (bottom - top) // 4
+        device.shell(f"input swipe {x} {bottom - margin} {x} {top + margin} 400")
+        time.sleep(0.7)
     if target is None:
-        raise ToolError(f"certificate {name!r} is not listed")
+        raise ToolError(f"certificate {name!r} is not listed on this page")
     tap_node(device, target, f"certificate {name!r}")
     time.sleep(1.0)
-
-    confirm = find_node(ui_dump(device), class_name="Button", labels=REMOVE_LABELS)
-    if confirm is None:
-        raise ToolError("cannot find the remove action for this certificate")
+    detail = ui_dump(device)
+    if detail is None or not any(
+        re.sub(r"[:\s]", "", node.get("text", "")).lower() == fingerprint
+        for node in detail.iter("node")
+    ):
+        raise ToolError("cannot confirm SHA-256 in certificate details. Remove manually.")
+    confirm = find_node(detail, class_name="Button", labels=REMOVE_LABELS)
     tap_node(device, confirm, "the remove button")
     time.sleep(1.0)
-
     final = find_node(ui_dump(device), class_name="Button", labels=OK_LABELS)
     if final is not None:
         tap_node(device, final, "the confirmation button")
         time.sleep(1.0)
-
-    if find_node_by_text(ui_dump(device), (name.lower(),)) is not None:
+    if fingerprint in device.user_fingerprints():
         raise ToolError(f"certificate {name!r} is still listed after removal")

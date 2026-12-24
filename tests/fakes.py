@@ -51,6 +51,7 @@ class FakeDevice:
         props: dict[str, str] | None = None,
         installer_starts: bool = True,
     ) -> None:
+        self.roots: set[str] = set()
         self.serial = serial
         self._model = model
         self._release = android_release
@@ -74,6 +75,12 @@ class FakeDevice:
         self.close_installer_on_tap = True
         self._dump_index = 0
         self._advance_dump = False
+
+    def user_fingerprints(self) -> set[str]:
+        return self.roots
+
+    def https(self, host: str, wait: float) -> tuple[bool | None, str]:
+        return None, "unavailable"
 
     @property
     def model(self) -> str:
@@ -240,7 +247,17 @@ def make_context(
         terminal=Terminal(enabled=False),
         state=state or StateStore(paths.state),
         bundles=bundles or FakeBundles([make_cert()]),
-        certdata=certdata or FakeCertdata(),
+        certdata=certdata
+        or FakeCertdata(
+            {
+                make_cert().sha1: CertRecord(
+                    label="test",
+                    server_auth="CKT_NSS_TRUSTED_DELEGATOR",
+                    distrust_after=None,
+                    not_after=None,
+                )
+            }
+        ),
         device_factory=lambda serial: device,
         now=lambda: now,
     )

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,7 +12,6 @@ from urllib.parse import urlsplit
 
 from .adb import AdbDevice
 from .certs import Cert
-from .config import CHROME_ACTIVITY, CHROME_PACKAGE
 from .errors import ToolError
 from .tls import fetch_chain, resolve_anchor
 from .truststore import StoreIndex
@@ -42,9 +40,9 @@ def analyse_host(
     chain = fetch_chain(host)
     if not chain:
         return HostResult(host, None, "unreachable", "no TLS response")
-    if store is not None and store.trusts_chain(chain):
+    if store is not None and store.trusts_chain(chain, host):
         return HostResult(host, None, "system")
-    anchor = resolve_anchor(chain, bundle)
+    anchor = resolve_anchor(chain, bundle, host)
     if anchor is None:
         return HostResult(host, None, "unknown", "cannot determine the anchor root")
     if anchor.not_after < datetime.now(UTC):
@@ -55,22 +53,7 @@ def analyse_host(
 
 
 def browser_check(device: AdbDevice, host: str, wait: float = 4.0) -> tuple[bool | None, str]:
-    try:
-        listing = device.shell(f"pm list packages {CHROME_PACKAGE}")
-    except ToolError:
-        return None, "chrome not installed"
-    if CHROME_PACKAGE not in listing:
-        return None, "chrome not installed"
-    device.logcat_clear()
-    device.shell(
-        f'am start -a android.intent.action.VIEW -d "https://{host}/?cau={int(time.time())}" '
-        f"-n {CHROME_ACTIVITY}"
-    )
-    time.sleep(wait)
-    codes = re.findall(r"net_error -(\d+)", device.logcat())
-    if codes:
-        return False, f"net_error -{codes[0]}"
-    return True, ""
+    return device.https(validate_host(host), wait)
 
 
 def validate_host(host: str) -> str:

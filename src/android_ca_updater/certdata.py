@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -169,13 +168,15 @@ class CertdataStore:
         max_age: timedelta = BUNDLE_MAX_AGE,
     ) -> dict[str, CertRecord]:
         meta = read_json(self.paths.certdata_meta) or {}
+        if meta.get("url") != CERTDATA_URL or not self.paths.certdata_txt.exists():
+            meta = {}
         cached_at = parse_timestamp(meta.get("fetched_at"))
         is_fresh = cached_at is not None and self.now() - cached_at < max_age
 
         if refresh or not is_fresh or not self.paths.certdata_txt.exists():
             self._download(meta=meta, quiet=quiet)
 
-        if not self.paths.certdata_txt.exists():
+        if meta.get("url") != CERTDATA_URL or not self.paths.certdata_txt.exists():
             raise ToolError("cannot obtain Mozilla certdata and no cached copy exists")
         return parse_certdata(self.paths.certdata_txt.read_text(encoding="utf-8", errors="replace"))
 
@@ -187,11 +188,7 @@ class CertdataStore:
                 _optional_string(meta.get("last_modified")),
             )
         except (OSError, RuntimeError) as exc:
-            if not self.paths.certdata_txt.exists():
-                raise ToolError(f"cannot download certdata: {exc}") from exc
-            if not quiet:
-                print(f"warning: using cached certdata ({exc})", file=sys.stderr)
-            return
+            raise ToolError(f"cannot download certdata: {exc}") from exc
 
         if body is None:
             text = self.paths.certdata_txt.read_text(encoding="utf-8", errors="replace")
@@ -201,14 +198,12 @@ class CertdataStore:
         try:
             parse_certdata(text)
         except ToolError as exc:
-            if not quiet:
-                print(f"warning: rejected certdata download: {exc}", file=sys.stderr)
-            return
+            raise ToolError(f"rejected certdata download: {exc}") from exc
 
         if body is not None:
             write_atomic(self.paths.certdata_txt, text)
         fresh = {
-            "source": "mozilla-gecko-dev",
+            "source": "mozilla-nss",
             "url": CERTDATA_URL,
             "fetched_at": self.now().isoformat(timespec="seconds"),
             "etag": headers.get("ETag"),

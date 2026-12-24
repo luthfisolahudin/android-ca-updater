@@ -5,18 +5,18 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ._version import __version__
-from .adb import AdbDevice, find_adb, pick_device
+from .adb import AdbDevice, Device, find_adb, pick_device
 from .bundle import Bundle, BundleProvider, BundleStore, UrllibHttpClient
 from .certdata import CertdataProvider, CertdataStore, classify_fingerprint, classify_root
 from .certs import Cert
 from .config import BUNDLE_MAX_AGE, DEFAULT_HOSTS, TRUSTED_FOR_TLS, Paths
 from .console import Terminal, print_device
-from .credentials import reconcile, remove_user_ca
+from .credentials import remove_user_ca
 from .diagnostics import analyse_host, browser_check, parse_hosts
 from .errors import NeedsUnlock, ToolError
 from .installer import install_root, safe_cert_name
@@ -219,7 +219,7 @@ def command_doctor(ctx: Context, opts: DoctorOptions) -> int:
     require_openssl()
     bundle = _bundle(ctx, opts)
     store = load_system_store(device, ctx.paths)
-    tracked = ctx.state.tracked(device.serial)
+    tracked = dict.fromkeys(device.user_fingerprints())
     hosts = parse_hosts(opts.hosts) if opts.hosts else list(DEFAULT_HOSTS)
 
     print_device(ctx.terminal, device, store, len(tracked))
@@ -266,15 +266,13 @@ def command_doctor(ctx: Context, opts: DoctorOptions) -> int:
         print(f"{len(missing)} root(s) missing: {names}")
         print("run: android-ca-updater fix")
         return 1
+    if any(r.source not in {"user", "user-untracked", "system"} for r in results):
+        return 1
     print(ctx.terminal.ok("all probed hosts chain to roots this device trusts"))
     if any(result.source == "user" for result in results):
-        print(ctx.terminal.dim("* trusted through a user CA installed by this tool"))
+        print(ctx.terminal.dim("* matched an installed Android user CA"))
     if any(result.source == "user-untracked" for result in results):
-        print(
-            ctx.terminal.dim(
-                "? the browser loads it, but the user CA was not installed by this tool"
-            )
-        )
+        print(ctx.terminal.dim("? Android HTTPS passed without a matching local root"))
     return 0
 
 
@@ -283,8 +281,7 @@ def command_fix(ctx: Context, opts: FixOptions) -> int:
     require_openssl()
     bundle = _bundle(ctx, opts)
     store = load_system_store(device, ctx.paths)
-    reconcile(device, ctx.state)
-    tracked = ctx.state.tracked(device.serial)
+    tracked = dict.fromkeys(device.user_fingerprints())
 
     targets: dict[str, Cert] = {}
     if opts.all_missing:
@@ -296,13 +293,23 @@ def command_fix(ctx: Context, opts: FixOptions) -> int:
     else:
         hosts = parse_hosts(opts.hosts) if opts.hosts else list(DEFAULT_HOSTS)
         results = [analyse_host(host, bundle.certs, store, tracked) for host in hosts]
-        if opts.browser and not device.is_locked():
+        if opts.browser:
+            device.ensure_unlocked()
             for result in results:
                 if result.source != "missing":
                     continue
-                trusted, _ = browser_check(device, result.host, wait=opts.wait)
+                trusted, reason = browser_check(device, result.host, wait=opts.wait)
                 if trusted is True:
                     result.source = "user-untracked"
+                elif trusted is None or (reason and reason != "SSLHandshakeException"):
+                    raise ToolError(f"Android HTTPS inconclusive for {result.host}: {reason}")
+        unresolved = [
+            r.host
+            for r in results
+            if r.source not in {"user", "user-untracked", "system", "missing"}
+        ]
+        if unresolved:
+            raise ToolError("Unable to verify chain for " + ", ".join(unresolved))
         targets = {}
         for result in results:
             if result.source == "missing" and result.anchor is not None:
@@ -312,23 +319,21 @@ def command_fix(ctx: Context, opts: FixOptions) -> int:
         print(ctx.terminal.ok("nothing to install"))
         return 0
 
-    try:
-        records = ctx.certdata.get(refresh=opts.refresh, quiet=True, max_age=opts.max_age)
-    except ToolError:
-        records = {}
-    if records:
-        blocked = {
-            fingerprint: cert
-            for fingerprint, cert in targets.items()
-            if classify_fingerprint(cert.sha1, records) == "distrusted"
-        }
-        for fingerprint in blocked:
-            targets.pop(fingerprint)
-        if blocked:
-            names = ", ".join(sorted(cert.common_name for cert in blocked.values()))
-            print(ctx.terminal.warn(f"refusing to install distrusted root(s): {names}"))
-        if not targets:
-            return 1
+    records = ctx.certdata.get(refresh=opts.refresh, quiet=True, max_age=opts.max_age)
+    if not records:
+        raise ToolError("Mozilla TLS policy unavailable")
+    blocked = {
+        fingerprint: cert
+        for fingerprint, cert in targets.items()
+        if classify_fingerprint(cert.sha1, records, ctx.now()) != "fine"
+    }
+    for fingerprint in blocked:
+        targets.pop(fingerprint)
+    if blocked:
+        names = ", ".join(sorted(cert.common_name for cert in blocked.values()))
+        print(ctx.terminal.warn(f"refusing to install distrusted root(s): {names}"))
+    if not targets:
+        return 1
 
     ordered = sorted(targets.values(), key=lambda cert: cert.common_name)
     print(f"{len(ordered)} root(s) to install:")
@@ -365,7 +370,7 @@ def command_fix(ctx: Context, opts: FixOptions) -> int:
     if failures:
         print(f"{failures} root(s) failed. Run `doctor` for details.")
         return 1
-    print(ctx.terminal.ok("done") + " - run `android-ca-updater verify` to confirm in the browser")
+    print(ctx.terminal.ok("done") + " - run `android-ca-updater verify` to confirm on Android")
     return 0
 
 
@@ -377,6 +382,7 @@ def command_verify(ctx: Context, opts: VerifyOptions) -> int:
     for host in hosts:
         trusted, detail = browser_check(device, host, wait=opts.wait)
         if trusted is None:
+            broken += 1
             print(f"{host:<32} {ctx.terminal.warn('skipped')} {detail}")
         elif trusted:
             print(f"{host:<32} {ctx.terminal.ok('ok')}")
@@ -388,7 +394,7 @@ def command_verify(ctx: Context, opts: VerifyOptions) -> int:
     if broken:
         print(f"{broken} host(s) still fail. Run `doctor` to see which root is missing.")
         return 1
-    print(ctx.terminal.ok("browser TLS checks passed"))
+    print(ctx.terminal.ok("Android TLS checks passed"))
     return 0
 
 
@@ -400,8 +406,11 @@ def command_audit(ctx: Context, opts: AuditOptions) -> int:
     tracked = ctx.state.tracked(device.serial)
     _backfill(ctx, device.serial, tracked)
     now = ctx.now()
-
-    print_device(ctx.terminal, device, store, len(tracked))
+    live = device.user_fingerprints()
+    tracked = {key: info for key, info in tracked.items() if key in live}
+    print_device(ctx.terminal, device, store, len(live))
+    if live.difference(tracked):
+        print(f"unmanaged   {len(live.difference(tracked))} user root(s) outside tool history")
     print(f"mozilla     {len(records)} roots in certdata (trust bits + distrust dates)")
     print()
 
@@ -501,7 +510,7 @@ def command_revoke(ctx: Context, opts: RevokeOptions) -> int:
         targets = [
             (fingerprint, info)
             for fingerprint, info in tracked.items()
-            if any(value in (info.get("name") or "").lower() for value in wanted)
+            if (info.get("name") or "").lower() in wanted
         ]
     else:
         raise ToolError("pass --name TEXT or --stale")
@@ -531,7 +540,7 @@ def command_revoke(ctx: Context, opts: RevokeOptions) -> int:
     for fingerprint, info in targets:
         name = info.get("name") or fingerprint[:12]
         try:
-            remove_user_ca(device, name)
+            remove_user_ca(device, name, fingerprint)
             ctx.state.untrack(device.serial, fingerprint)
             print(f"  {ctx.terminal.ok('removed')} {name}")
         except NeedsUnlock:
@@ -557,7 +566,7 @@ def command_list(ctx: Context, opts: ListOptions) -> int:
         local_path=opts.bundle_path(),
     )
     store = load_system_store(device, ctx.paths)
-    tracked = ctx.state.tracked(device.serial)
+    tracked = dict.fromkeys(device.user_fingerprints())
 
     for cert in sorted(bundle.certs, key=lambda item: item.common_name.lower()):
         if store is not None and store.has(cert):
@@ -624,9 +633,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--browser",
         action="store_true",
-        help="confirm hosts that look broken by loading them in Chrome and reading logcat",
+        help="confirm missing roots through Android HTTPS",
     )
-    doctor.add_argument("--wait", type=float, default=4.0, help="seconds to wait per browser check")
+    doctor.add_argument(
+        "--wait", type=float, default=4.0, help="seconds to wait per Android HTTPS check"
+    )
     doctor.set_defaults(func=command_doctor, options_type=DoctorOptions)
 
     fix = subparsers.add_parser("fix", help="install the missing roots as user CAs")
@@ -637,9 +648,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--browser",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="skip roots for hosts the browser already loads (default: on when unlocked)",
+        help="skip roots for hosts Android already trusts (default: on when unlocked)",
     )
-    fix.add_argument("--wait", type=float, default=4.0, help="seconds to wait per browser check")
+    fix.add_argument(
+        "--wait", type=float, default=4.0, help="seconds to wait per Android HTTPS check"
+    )
     fix.add_argument(
         "--all-missing",
         action="store_true",
@@ -647,9 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fix.set_defaults(func=command_fix, options_type=FixOptions)
 
-    verify = subparsers.add_parser(
-        "verify", help="check hosts in Chrome and read TLS errors from logcat"
-    )
+    verify = subparsers.add_parser("verify", help="verify HTTPS using Android app trust")
     add_common(verify)
     verify.add_argument(
         "--wait", type=float, default=4.0, help="seconds to wait per host (default 4)"
@@ -666,7 +677,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     revoke = subparsers.add_parser("revoke", help="remove user CAs installed by this tool")
     add_common(revoke)
-    revoke.add_argument("--name", nargs="+", help="certificate name substring(s) to remove")
+    revoke.add_argument("--name", nargs="+", help="exact certificate name(s) to remove")
     revoke.add_argument(
         "--stale", action="store_true", help="remove roots now distrusted/expired/removed"
     )
@@ -689,7 +700,14 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
     context = ctx or Context.create()
     options = args.options_type.from_namespace(args)
     try:
-        return int(args.func(context, options) or 0)
+        device = context.device_factory(options.serial)
+        try:
+            return int(
+                args.func(replace(context, device_factory=lambda _serial: device), options) or 0
+            )
+        finally:
+            if isinstance(device, Device):
+                device.probe.close()
     except ToolError as exc:
         context.terminal.error(str(exc))
         return 2

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .errors import NeedsUnlock, ToolError
+from .probe import Probe
 from .process import run
 
 _SDK_CANDIDATES = (
@@ -22,6 +23,10 @@ class AdbDevice(Protocol):
     """The slice of device behavior the flows need (fakeable in tests)."""
 
     serial: str
+
+    def user_fingerprints(self) -> set[str]: ...
+
+    def https(self, host: str, wait: float) -> tuple[bool | None, str]: ...
 
     @property
     def model(self) -> str: ...
@@ -43,10 +48,6 @@ class AdbDevice(Protocol):
 
     def getprop(self, name: str) -> str: ...
 
-    def logcat_clear(self) -> None: ...
-
-    def logcat(self) -> str: ...
-
     def is_locked(self) -> bool: ...
 
     def ensure_unlocked(self) -> None: ...
@@ -56,6 +57,13 @@ class Device:
     def __init__(self, adb: str, serial: str) -> None:
         self.adb = adb
         self.serial = serial
+        self.probe = Probe(adb, serial)
+
+    def user_fingerprints(self) -> set[str]:
+        return self.probe.fingerprints()
+
+    def https(self, host: str, wait: float) -> tuple[bool | None, str]:
+        return self.probe.https(host, wait)
 
     def shell(self, command: str, timeout: int = 90) -> str:
         proc = run([self.adb, "-s", self.serial, "shell", command], timeout=timeout)
@@ -70,13 +78,6 @@ class Device:
 
     def getprop(self, name: str) -> str:
         return self.shell(f"getprop {name}").strip()
-
-    def logcat_clear(self) -> None:
-        run([self.adb, "-s", self.serial, "logcat", "-c"], check=False)
-
-    def logcat(self) -> str:
-        proc = run([self.adb, "-s", self.serial, "logcat", "-d"], check=False, timeout=60)
-        return proc.stdout.decode("utf-8", "replace")
 
     @property
     def model(self) -> str:

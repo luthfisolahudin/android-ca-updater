@@ -39,10 +39,7 @@ DEFAULT_HOSTS = (
 OK_LABELS = ("ok", "oke", "simpan", "save", "确定", "aceptar")
 SCREEN_LOCK_LABELS = ("kunci layar", "screen lock")
 
-CERTDATA_URL = (
-    "https://raw.githubusercontent.com/mozilla/gecko-dev/master/"
-    "security/nss/lib/ckfw/builtins/certdata.txt"
-)
+CERTDATA_URL = "https://raw.githubusercontent.com/mozilla/nss/master/lib/ckfw/builtins/certdata.txt"
 TRUSTED_FOR_TLS = "CKT_NSS_TRUSTED_DELEGATOR"
 MIN_ROOTS = 50
 

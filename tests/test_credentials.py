@@ -5,14 +5,11 @@ import pytest
 from android_ca_updater.config import CREDENTIAL_ACTIVITIES
 from android_ca_updater.credentials import (
     open_credential_manager,
-    reconcile,
     remove_user_ca,
     select_user_tab,
-    user_ca_names,
 )
 from android_ca_updater.errors import NeedsUnlock, ToolError
-from android_ca_updater.state import StateStore
-from fakes import FakeDevice, make_cert
+from fakes import FakeDevice
 
 ACTIVITY_1, ACTIVITY_2 = CREDENTIAL_ACTIVITIES
 NAME = "My Root"
@@ -87,68 +84,36 @@ def test_select_user_tab_taps_the_tab() -> None:
     assert device.taps == ["input tap 50 50"]
 
 
-def test_user_ca_names_returns_visible_labels() -> None:
-    device = FakeDevice(dumps=[TAB, LIST_WITH])
-    assert user_ca_names(device) == {NAME}
+FP = "ab" * 32
+DETAIL = REMOVE_DIALOG.replace("<hierarchy>", f'<hierarchy><node text="{FP}"/>')
 
 
-def test_user_ca_names_is_none_when_locked() -> None:
-    device = FakeDevice(locked=True)
-    assert user_ca_names(device) is None
-    assert device.commands == []
-
-
-def test_user_ca_names_is_none_without_a_dump() -> None:
-    device = FakeDevice(dumps=["not a dump"])
-    assert user_ca_names(device) is None
-
-
-def test_remove_user_ca_happy_path(no_sleep: None) -> None:
-    device = FakeDevice(dumps=[TAB, LIST_WITH, REMOVE_DIALOG, CONFIRM_DIALOG, LIST_WITHOUT])
-    remove_user_ca(device, NAME)
+def test_remove_user_ca_happy_path(no_sleep: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    device = FakeDevice(dumps=[TAB, LIST_WITH, DETAIL, CONFIRM_DIALOG])
+    reads = iter([{FP}, set()])
+    monkeypatch.setattr(device, "user_fingerprints", lambda: next(reads))
+    remove_user_ca(device, NAME, FP)
     assert len(device.taps) == 4
 
 
-def test_remove_user_ca_detects_a_still_listed_certificate(no_sleep: None) -> None:
-    device = FakeDevice(dumps=[TAB, LIST_WITH, REMOVE_DIALOG, CONFIRM_DIALOG, LIST_WITH])
-    with pytest.raises(ToolError, match="still listed after removal"):
-        remove_user_ca(device, NAME)
-
-
-def test_remove_user_ca_requires_a_listed_certificate(no_sleep: None) -> None:
-    device = FakeDevice(dumps=[TAB, LIST_WITHOUT])
-    with pytest.raises(ToolError, match="is not listed"):
-        remove_user_ca(device, NAME)
+@pytest.mark.parametrize(
+    "name,detail", [("My", DETAIL), (NAME, REMOVE_DIALOG), (NAME, DETAIL.replace(FP, "cd" * 32))]
+)
+def test_reject_unverified_removal(no_sleep: None, name: str, detail: str) -> None:
+    device = FakeDevice(dumps=[TAB, LIST_WITH, detail])
+    device.roots.add(FP)
+    with pytest.raises(ToolError):
+        remove_user_ca(device, name, FP)
+    assert len(device.taps) <= 2
 
 
 def test_remove_user_ca_requires_an_unlocked_device() -> None:
-    device = FakeDevice(locked=True)
     with pytest.raises(NeedsUnlock):
-        remove_user_ca(device, NAME)
+        remove_user_ca(FakeDevice(locked=True), NAME, FP)
 
 
-def test_reconcile_untracks_vanished_roots(state_store: StateStore) -> None:
-    kept = make_cert(der=b"kept", subject="CN=Kept Root")
-    vanished = make_cert(der=b"gone", subject="CN=Gone Root")
-    state_store.track("FAKE123", kept, "Kept Root")
-    state_store.track("FAKE123", vanished, "Gone Root")
-    kept_list = (
-        '<hierarchy><node class="android.widget.TextView" text="Kept Root" '
-        'bounds="[0,0][100,100]"/></hierarchy>'
-    )
-    device = FakeDevice(dumps=[TAB, kept_list])
-
-    reconcile(device, state_store)
-
-    assert list(state_store.tracked("FAKE123")) == [kept.fingerprint]
-
-
-def test_reconcile_is_a_noop_when_the_list_is_unavailable(
-    state_store: StateStore,
-) -> None:
-    cert = make_cert(der=b"kept", subject="CN=Kept Root")
-    state_store.track("FAKE123", cert, "Kept Root")
-
-    reconcile(FakeDevice(locked=True), state_store)
-
-    assert list(state_store.tracked("FAKE123")) == [cert.fingerprint]
+def test_missing_fingerprint_stops_before_any_tap() -> None:
+    device = FakeDevice()
+    with pytest.raises(ToolError, match="absent"):
+        remove_user_ca(device, NAME, FP)
+    assert not device.taps

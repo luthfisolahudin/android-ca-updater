@@ -29,12 +29,12 @@ class StoreIndex:
                 return True
         return False
 
-    def trusts_chain(self, chain: list[Cert]) -> bool:
+    def trusts_chain(self, chain: list[Cert], host: str | None = None) -> bool:
         from .tls import verify_chain_with_cafile
 
         if not chain or self.bundle_path is None:
             return False
-        return verify_chain_with_cafile(chain, self.bundle_path)
+        return verify_chain_with_cafile(chain, self.bundle_path, host)
 
     def __len__(self) -> int:
         return len(self.by_fingerprint)

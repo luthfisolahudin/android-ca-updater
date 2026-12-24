@@ -53,7 +53,7 @@ def print_device(
             "system CAs  "
             + terminal.warn("unavailable (could not read /system/etc/security/cacerts)")
         )
-    print(f"user CAs    {tracked_count} roots installed by this tool")
+    print(f"user CAs    {tracked_count} roots")
     if device.sdk >= 24:
         print(
             terminal.dim(

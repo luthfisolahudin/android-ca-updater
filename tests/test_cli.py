@@ -25,7 +25,9 @@ def stub_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def no_browser_loads(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "browser_check", lambda device, host, wait=4.0: (False, ""))
+    monkeypatch.setattr(
+        cli, "browser_check", lambda device, host, wait=4.0: (False, "SSLHandshakeException")
+    )
 
 
 def analyse_missing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -124,7 +126,7 @@ def test_doctor_browser_check_marks_untracked_roots(
 
     out = capsys.readouterr().out
     assert "ok?" in out
-    assert "was not installed by this tool" in out
+    assert "Android HTTPS passed" in out
 
 
 def test_doctor_rejects_invalid_hosts(
@@ -236,7 +238,7 @@ def test_verify_skips_without_chrome(
         cli, "browser_check", lambda device, host, wait=4.0: (None, "chrome not installed")
     )
 
-    assert main(["verify", "--hosts", "github.com"], ctx=ctx) == 0
+    assert main(["verify", "--hosts", "github.com"], ctx=ctx) == 1
     assert "skipped" in capsys.readouterr().out
 
 
@@ -247,7 +249,7 @@ def test_verify_success(
     monkeypatch.setattr(cli, "browser_check", lambda device, host, wait=4.0: (True, ""))
 
     assert main(["verify", "--hosts", "github.com"], ctx=ctx) == 0
-    assert "browser TLS checks passed" in capsys.readouterr().out
+    assert "Android TLS checks passed" in capsys.readouterr().out
 
 
 def test_audit_reports_removed_roots(
@@ -280,6 +282,7 @@ def test_audit_flags_stale_user_cas(
     cert = make_cert(der=b"user-cert", subject="CN=User Root")
     ctx = make_context(paths=paths, device=FakeDevice(), certdata=FakeCertdata({}))
     ctx.state.track("FAKE123", cert, "User Root")
+    ctx.device_factory(None).user_fingerprints().add(cert.fingerprint)
     monkeypatch.setattr(cli, "load_system_store", lambda *args: build_index([]))
 
     assert main(["audit"], ctx=ctx) == 0
@@ -293,7 +296,7 @@ def test_revoke_dry_run(paths, capsys: pytest.CaptureFixture[str]) -> None:
     ctx = make_context(paths=paths, device=FakeDevice(), bundles=FakeBundles([cert]))
     ctx.state.track("FAKE123", cert, "My Root")
 
-    assert main(["revoke", "--name", "My", "--dry-run"], ctx=ctx) == 0
+    assert main(["revoke", "--name", "My Root", "--dry-run"], ctx=ctx) == 0
 
     out = capsys.readouterr().out
     assert "My Root" in out
@@ -331,7 +334,9 @@ def test_revoke_removes_and_untracks(
     ctx = make_context(paths=paths, device=FakeDevice(), certdata=FakeCertdata({}))
     ctx.state.track("FAKE123", cert, "User Root")
     removed: list[str] = []
-    monkeypatch.setattr(cli, "remove_user_ca", lambda device, name: removed.append(name))
+    monkeypatch.setattr(
+        cli, "remove_user_ca", lambda device, name, fingerprint: removed.append(name)
+    )
 
     assert main(["revoke", "--stale", "--yes"], ctx=ctx) == 0
 
